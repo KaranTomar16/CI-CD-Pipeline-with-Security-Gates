@@ -1,0 +1,36 @@
+# ============================================================
+# Trivy Configuration — CI/CD Security Pipeline
+# ============================================================
+
+# Severity levels that FAIL the pipeline
+severity:
+  - HIGH
+  - CRITICAL
+
+# Exit with code 1 if vulnerabilities found (used in CI)
+exit-code: 1
+
+# Ignore file path
+ignorefile: .trivyignore
+
+# Output format options: table | json | sarif | cyclonedx
+# (overridden per-step in CI workflow)
+format: table
+
+# Skip specific vulnerability types (optional)
+# vuln-type:
+#   - os
+#   - library
+
+# Timeout for scan
+timeout: 5m0s
+
+# Cache directory
+cache-dir: /tmp/trivy-cache
+
+# Skip update of vulnerability database (set true to speed up local runs if DB is fresh)
+skip-db-update: false
+
+# Scan target types
+scan:
+  - image

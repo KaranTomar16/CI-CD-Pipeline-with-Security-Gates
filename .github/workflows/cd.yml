@@ -1,0 +1,162 @@
+name: "CD — Deploy to AWS EC2"
+
+on:
+  workflow_run:
+    workflows: ["CI — Build · Test · Security Scan"]
+    types: [completed]
+    branches: [main]
+
+  # Allow manual deploys with a specific tag
+  workflow_dispatch:
+    inputs:
+      image_tag:
+        description: "Image tag to deploy (default: latest git SHA)"
+        required: false
+        default: ""
+
+jobs:
+  deploy:
+    name: "Deploy to EC2"
+    runs-on: ubuntu-latest
+    # Only deploy if CI passed
+    if: >
+      github.event_name == 'workflow_dispatch' ||
+      github.event.workflow_run.conclusion == 'success'
+
+    environment:
+      name: production
+      url: http://${{ steps.get-host.outputs.ec2_host }}:5000
+
+    permissions:
+      id-token: write
+      contents: read
+      deployments: write
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_OIDC_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - name: Login to Amazon ECR
+        id: ecr-login
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Resolve image tag
+        id: resolve-tag
+        run: |
+          if [ -n "${{ inputs.image_tag }}" ]; then
+            TAG="${{ inputs.image_tag }}"
+          else
+            TAG="${{ github.event.workflow_run.head_sha || github.sha }}"
+          fi
+          echo "tag=${TAG}" >> $GITHUB_OUTPUT
+          echo "image=${{ steps.ecr-login.outputs.registry }}/${{ vars.ECR_REPOSITORY }}:${TAG}" >> $GITHUB_OUTPUT
+          echo "Deploying image tag: ${TAG}"
+
+      - name: Get EC2 host
+        id: get-host
+        run: echo "ec2_host=${{ secrets.EC2_HOST }}" >> $GITHUB_OUTPUT
+
+      - name: Set up SSH key
+        run: |
+          mkdir -p ~/.ssh
+          echo "${{ secrets.EC2_SSH_KEY }}" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          ssh-keyscan -H "${{ secrets.EC2_HOST }}" >> ~/.ssh/known_hosts 2>/dev/null
+
+      - name: Deploy to EC2
+        id: deploy
+        env:
+          ECR_REGISTRY: ${{ steps.ecr-login.outputs.registry }}
+          ECR_REPO: ${{ vars.ECR_REPOSITORY }}
+          IMAGE_TAG: ${{ steps.resolve-tag.outputs.tag }}
+          AWS_REGION: ${{ vars.AWS_REGION }}
+        run: |
+          ssh -i ~/.ssh/deploy_key \
+              -o StrictHostKeyChecking=no \
+              ${{ vars.EC2_USER }}@${{ secrets.EC2_HOST }} \
+              "bash -s" << REMOTE_SCRIPT
+            set -euo pipefail
+
+            ECR_REGISTRY="${ECR_REGISTRY}"
+            ECR_REPO="${ECR_REPO}"
+            IMAGE_TAG="${IMAGE_TAG}"
+            AWS_REGION="${AWS_REGION}"
+
+            echo "=== [$(date)] Starting deployment: \${ECR_REGISTRY}/\${ECR_REPO}:\${IMAGE_TAG} ==="
+
+            # Authenticate with ECR
+            aws ecr get-login-password --region "\${AWS_REGION}" | \
+              docker login --username AWS --password-stdin "\${ECR_REGISTRY}"
+
+            # Pull new image
+            docker pull "\${ECR_REGISTRY}/\${ECR_REPO}:\${IMAGE_TAG}"
+
+            # Zero-downtime swap: start new container on temp port, then cut over
+            docker stop cicd-app-new 2>/dev/null || true
+            docker rm   cicd-app-new 2>/dev/null || true
+
+            docker run -d \
+              --name cicd-app-new \
+              --restart unless-stopped \
+              -p 5001:5000 \
+              -e APP_ENV=production \
+              -e AWS_DEFAULT_REGION="\${AWS_REGION}" \
+              "\${ECR_REGISTRY}/\${ECR_REPO}:\${IMAGE_TAG}"
+
+            # Wait and verify new container is healthy
+            sleep 8
+            if curl -fsS http://localhost:5001/health > /dev/null 2>&1; then
+              echo "✅ New container healthy — cutting over"
+              docker stop cicd-app    2>/dev/null || true
+              docker rm   cicd-app    2>/dev/null || true
+              docker rename cicd-app-new cicd-app
+              docker update --publish-add 5000:5000 cicd-app 2>/dev/null || true
+              # Restart on final port
+              docker stop cicd-app
+              docker run -d \
+                --name cicd-app \
+                --restart unless-stopped \
+                -p 5000:5000 \
+                -e APP_ENV=production \
+                -e AWS_DEFAULT_REGION="\${AWS_REGION}" \
+                "\${ECR_REGISTRY}/\${ECR_REPO}:\${IMAGE_TAG}"
+              docker rm cicd-app-new 2>/dev/null || true
+            else
+              echo "❌ New container unhealthy — rolling back!"
+              docker stop cicd-app-new 2>/dev/null || true
+              docker rm   cicd-app-new 2>/dev/null || true
+              exit 1
+            fi
+
+            echo "=== [$(date)] Deployment complete ==="
+          REMOTE_SCRIPT
+
+      # ── Post-deploy health check from GitHub Actions runner ──
+      - name: Post-deploy health check
+        id: health-check
+        run: |
+          bash scripts/health-check.sh \
+            "http://${{ secrets.EC2_HOST }}:5000/health" \
+            10 5
+
+      - name: Trigger rollback on health-check failure
+        if: failure() && steps.health-check.outcome == 'failure'
+        uses: benc-uk/workflow-dispatch@v1
+        with:
+          workflow: rollback.yml
+          token: ${{ secrets.GITHUB_TOKEN }}
+          inputs: '{"version": "${{ steps.resolve-tag.outputs.tag }}", "reason": "Post-deploy health check failed in CD pipeline"}'
+
+      - name: Cleanup old Docker images on EC2
+        if: success()
+        run: |
+          ssh -i ~/.ssh/deploy_key \
+              -o StrictHostKeyChecking=no \
+              ${{ vars.EC2_USER }}@${{ secrets.EC2_HOST }} \
+              "docker image prune -f --filter 'dangling=true'"

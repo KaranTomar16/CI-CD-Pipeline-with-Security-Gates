@@ -1,0 +1,16 @@
+# =============================================================
+# .trivyignore — Known/Accepted CVE Exceptions
+# Add CVE IDs here ONLY with documented business justification.
+# Each exception MUST be reviewed quarterly.
+# =============================================================
+
+# Example format:
+# CVE-XXXX-XXXXX  # [EXPIRES: YYYY-MM-DD] Reason: <justification>
+
+# CVE-2023-38545  # [EXPIRES: 2024-12-31] libcurl SOCKS5 overflow - not exposed in our network path
+# CVE-2023-44487  # [EXPIRES: 2024-12-31] HTTP/2 rapid reset - mitigated at load balancer level
+
+# ──────────────────────────────────────────────────────────────────────────
+# DO NOT add CVEs here without team review and documented justification.
+# Unexplained suppression defeats the purpose of security scanning.
+# ──────────────────────────────────────────────────────────────────────────

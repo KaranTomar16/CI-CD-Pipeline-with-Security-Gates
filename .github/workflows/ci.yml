@@ -1,0 +1,205 @@
+name: "CI — Build · Test · Security Scan"
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+    branches: [main, develop]
+
+# Cancel in-progress runs on the same branch
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  IMAGE_NAME: cicd-security-pipeline
+  PYTHON_VERSION: "3.12"
+
+jobs:
+  # ────────────────────────────────────────────────────────────
+  # JOB 1: Unit Tests + Code Coverage
+  # ────────────────────────────────────────────────────────────
+  test:
+    name: "Unit Tests"
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ env.PYTHON_VERSION }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install -r app/requirements.txt
+
+      - name: Run Bandit static security analysis
+        run: bandit -r app/ -ll -f json -o bandit-report.json || true
+
+      - name: Upload Bandit report
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: bandit-report
+          path: bandit-report.json
+          retention-days: 14
+
+      - name: Run Safety dependency check
+        run: safety check -r app/requirements.txt --full-report || true
+
+      - name: Run pytest with coverage
+        run: |
+          pytest tests/ \
+            --cov=app \
+            --cov-report=xml:coverage.xml \
+            --cov-report=term-missing \
+            --junitxml=test-results.xml \
+            -v
+
+      - name: Upload test results
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: test-results
+          path: |
+            test-results.xml
+            coverage.xml
+          retention-days: 14
+
+  # ────────────────────────────────────────────────────────────
+  # JOB 2: Docker Build + Trivy Scan (SECURITY GATE)
+  # ────────────────────────────────────────────────────────────
+  security-gate:
+    name: "Security Gate — Trivy Container Scan"
+    runs-on: ubuntu-latest
+    needs: [test]
+    permissions:
+      contents: read
+      security-events: write   # Required to upload SARIF to GitHub Security tab
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Generate image metadata
+        id: meta
+        run: |
+          echo "IMAGE_TAG=${{ env.IMAGE_NAME }}:${{ github.sha }}" >> $GITHUB_OUTPUT
+          echo "BUILD_DATE=$(date -u +%Y-%m-%dT%H:%M:%SZ)"        >> $GITHUB_OUTPUT
+          echo "GIT_COMMIT=${{ github.sha }}"                      >> $GITHUB_OUTPUT
+          echo "APP_VERSION=$(cat app/requirements.txt | head -1 | tr -d '#')" >> $GITHUB_OUTPUT
+
+      - name: Build Docker image (no push yet)
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          push: false
+          tags: ${{ steps.meta.outputs.IMAGE_TAG }}
+          build-args: |
+            APP_VERSION=${{ github.ref_name }}-${{ github.sha }}
+            GIT_COMMIT=${{ github.sha }}
+            BUILD_DATE=${{ steps.meta.outputs.BUILD_DATE }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          load: true
+
+      # ── TRIVY SECURITY GATE ──────────────────────────────────
+      # This step FAILS THE PIPELINE if HIGH or CRITICAL CVEs are found.
+      # The image is NOT pushed to ECR if this step fails.
+      - name: "🔒 Trivy — SECURITY GATE (fail on HIGH/CRITICAL)"
+        uses: aquasecurity/trivy-action@master
+        with:
+          image-ref: ${{ steps.meta.outputs.IMAGE_TAG }}
+          format: table
+          exit-code: "1"
+          ignore-unfixed: true
+          vuln-type: "os,library"
+          severity: "HIGH,CRITICAL"
+          trivyignores: .trivyignore
+
+      # ── TRIVY SARIF UPLOAD (for GitHub Security tab) ─────────
+      # Runs always so we can see results even if gate failed.
+      - name: "Trivy — SARIF report for GitHub Security tab"
+        if: always()
+        uses: aquasecurity/trivy-action@master
+        with:
+          image-ref: ${{ steps.meta.outputs.IMAGE_TAG }}
+          format: sarif
+          output: trivy-results.sarif
+          exit-code: "0"
+          severity: "HIGH,CRITICAL"
+          trivyignores: .trivyignore
+
+      - name: Upload Trivy SARIF to GitHub Security tab
+        if: always()
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: trivy-results.sarif
+          category: trivy-container-scan
+
+      - name: Upload Trivy SARIF artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: trivy-sarif
+          path: trivy-results.sarif
+          retention-days: 30
+
+  # ────────────────────────────────────────────────────────────
+  # JOB 3: Push to ECR — ONLY after security gate passes
+  # ────────────────────────────────────────────────────────────
+  push-to-ecr:
+    name: "Push Image to ECR"
+    runs-on: ubuntu-latest
+    needs: [security-gate]
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    outputs:
+      image-tag: ${{ steps.push.outputs.image-tag }}
+
+    permissions:
+      id-token: write   # Required for OIDC
+      contents: read
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials (OIDC — no static keys)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_OIDC_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - name: Login to Amazon ECR
+        id: ecr-login
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build and push to ECR
+        id: push
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          push: true
+          tags: |
+            ${{ steps.ecr-login.outputs.registry }}/${{ vars.ECR_REPOSITORY }}:${{ github.sha }}
+            ${{ steps.ecr-login.outputs.registry }}/${{ vars.ECR_REPOSITORY }}:latest
+          build-args: |
+            APP_VERSION=${{ github.ref_name }}-${{ github.sha }}
+            GIT_COMMIT=${{ github.sha }}
+            BUILD_DATE=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Output image tag
+        id: output-tag
+        run: |
+          echo "image-tag=${{ github.sha }}" >> $GITHUB_OUTPUT
+          echo "✅ Image pushed: ${{ steps.ecr-login.outputs.registry }}/${{ vars.ECR_REPOSITORY }}:${{ github.sha }}"

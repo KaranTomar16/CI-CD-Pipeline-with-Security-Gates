@@ -1,0 +1,48 @@
+# =============================================================
+# .dockerignore — CI/CD Security Pipeline
+# =============================================================
+
+# Version control
+.git/
+.gitignore
+
+# Docs & IaC (not needed in image)
+docs/
+infra/
+*.md
+*.tf
+*.tfstate
+*.tfvars
+
+# Test code
+tests/
+.pytest_cache/
+htmlcov/
+.coverage*
+
+# CI/CD
+.github/
+scripts/
+
+# Python artifacts
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+
+# Secrets
+.env
+.env.*
+!.env.example
+
+# IDE
+.vscode/
+.idea/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Docker compose (no need inside image)
+docker-compose*.yml

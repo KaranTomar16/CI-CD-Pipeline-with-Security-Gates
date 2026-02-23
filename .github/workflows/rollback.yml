@@ -1,0 +1,136 @@
+name: "Rollback — Revert to Previous Version"
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Image tag (git SHA) to roll back TO"
+        required: true
+      reason:
+        description: "Reason for rollback"
+        required: false
+        default: "Manual rollback requested"
+
+  # Can be called from cd.yml on health-check failure
+  workflow_call:
+    inputs:
+      version:
+        type: string
+        required: true
+      reason:
+        type: string
+        required: false
+        default: "Called by CD pipeline on health-check failure"
+
+jobs:
+  rollback:
+    name: "Rollback EC2 to ${{ inputs.version }}"
+    runs-on: ubuntu-latest
+    environment: production
+
+    permissions:
+      id-token: write
+      contents: read
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Log rollback initiation
+        run: |
+          echo "🔄 ROLLBACK INITIATED"
+          echo "   Version  : ${{ inputs.version }}"
+          echo "   Reason   : ${{ inputs.reason }}"
+          echo "   Triggered: ${{ github.actor }} @ $(date -u)"
+
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_OIDC_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - name: Login to ECR
+        id: ecr-login
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Verify rollback image exists in ECR
+        run: |
+          IMAGE="${{ steps.ecr-login.outputs.registry }}/${{ vars.ECR_REPOSITORY }}:${{ inputs.version }}"
+          echo "Checking image: ${IMAGE}"
+          docker manifest inspect "${IMAGE}" || {
+            echo "❌ Image tag '${{ inputs.version }}' not found in ECR!"
+            exit 1
+          }
+          echo "✅ Image verified: ${IMAGE}"
+          echo "ROLLBACK_IMAGE=${IMAGE}" >> $GITHUB_ENV
+
+      - name: Set up SSH key
+        run: |
+          mkdir -p ~/.ssh
+          echo "${{ secrets.EC2_SSH_KEY }}" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          ssh-keyscan -H "${{ secrets.EC2_HOST }}" >> ~/.ssh/known_hosts 2>/dev/null
+
+      - name: Execute rollback on EC2
+        run: |
+          ssh -i ~/.ssh/deploy_key \
+              -o StrictHostKeyChecking=no \
+              ${{ vars.EC2_USER }}@${{ secrets.EC2_HOST }} \
+              "bash -s" << REMOTE_SCRIPT
+            set -euo pipefail
+
+            ROLLBACK_IMAGE="${ROLLBACK_IMAGE}"
+            AWS_REGION="${{ vars.AWS_REGION }}"
+
+            echo "=== [$(date)] ROLLBACK to: \${ROLLBACK_IMAGE} ==="
+
+            # Re-authenticate with ECR
+            aws ecr get-login-password --region "\${AWS_REGION}" | \
+              docker login --username AWS --password-stdin \
+              "\$(echo \${ROLLBACK_IMAGE} | cut -d/ -f1)"
+
+            # Pull the rollback image
+            docker pull "\${ROLLBACK_IMAGE}"
+
+            # Stop and replace current container
+            PREV_IMAGE=\$(docker inspect cicd-app --format='{{.Config.Image}}' 2>/dev/null || echo "none")
+            echo "Previous image: \${PREV_IMAGE}"
+
+            docker stop cicd-app 2>/dev/null || true
+            docker rm   cicd-app 2>/dev/null || true
+
+            docker run -d \
+              --name cicd-app \
+              --restart unless-stopped \
+              -p 5000:5000 \
+              -e APP_ENV=production \
+              -e AWS_DEFAULT_REGION="\${AWS_REGION}" \
+              "\${ROLLBACK_IMAGE}"
+
+            echo "Waiting for container to be healthy..."
+            sleep 8
+
+            if curl -fsS http://localhost:5000/health > /dev/null 2>&1; then
+              echo "✅ Rollback successful — service healthy on: \${ROLLBACK_IMAGE}"
+            else
+              echo "❌ Rollback FAILED — service unhealthy!"
+              docker logs cicd-app --tail=50
+              exit 1
+            fi
+          REMOTE_SCRIPT
+
+      - name: Post-rollback health verification
+        run: |
+          bash scripts/health-check.sh \
+            "http://${{ secrets.EC2_HOST }}:5000/health" \
+            10 5
+          echo "✅ Rollback verified — service healthy"
+
+      - name: Log rollback completion
+        run: |
+          echo "===================================="
+          echo "  ROLLBACK COMPLETE"
+          echo "  Image:  ${{ inputs.version }}"
+          echo "  Reason: ${{ inputs.reason }}"
+          echo "  Time:   $(date -u)"
+          echo "===================================="
